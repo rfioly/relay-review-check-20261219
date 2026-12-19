@@ -1,0 +1,88 @@
+name: Relay official conformance (sanitized public results only)
+'on':
+  push:
+    branches: [relay-catalog-preview-check]
+    paths: ['.github/workflows/relay-conformance.yml']
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    # Leave room for up to three upstream 12-minute visits and a separate 5-minute real request.
+    timeout-minutes: 50
+    steps:
+      - name: Run pinned upstream checker; publish bounded results only
+        shell: bash
+        run: |
+          set -eu
+          test "${GITHUB_REF_NAME}" = "relay-catalog-preview-check"
+          cd "$RUNNER_TEMP"
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/checker"
+          cd "$work"
+          node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'
+          command -v google-chrome >/dev/null
+          rev=b33d11b22326668f030ab7496083980b0b6fc5db
+          git -C checker init -q
+          git -C checker fetch --quiet --depth=1 https://github.com/cognizant-ai-labs/agentic-web.git "$rev"
+          git -C checker checkout -q --detach FETCH_HEAD
+          test "$(git -C checker rev-parse HEAD)" = "$rev"
+          url=https://relay-review-bd7326-catalog-preview.rfioly.workers.dev/
+          if curl --noproxy '*' -fsS --max-time 12 -o /dev/null "${url}agent-manifest.json" 2>/dev/null; then
+            preflight=reachable
+          else
+            preflight=failed
+            echo "Direct preflight failed; running the unmodified official checker anyway."
+          fi
+          cd checker
+          set +e
+          node conformance/check_site.mjs "$url" --json > ../report.json 2> ../stderr.txt
+          rc=$?
+          set -e
+          cd ..
+          node --input-type=commonjs - "$rc" "$preflight" <<'NODE'
+          const fs = require('node:fs');
+          const rc = Number(process.argv[2]);
+          const preflight = process.argv[3] === 'reachable' ? 'reachable' : 'failed';
+          let r;
+          try {
+            const info = fs.statSync('report.json');
+            if (info.size > 2_000_000) throw new Error();
+            r = JSON.parse(fs.readFileSync('report.json', 'utf8'));
+          } catch {
+            console.log(JSON.stringify({officialExit:rc, preflight,
+              verdict:'UNAVAILABLE', diagnostic:'missing-invalid-or-oversized-report', fullyObserved:false}));
+            process.exit(1);
+          }
+          const ids = new Set(['S1','S2','M1','M2','M3','M4','M5','L1','N1','N2','N3','N4','N5','N6',
+            'N7','N8','N9','N10','N11','N12','F1','R1','P1','P2','P3','P4','P5','P6']);
+          const statuses = new Set(['pass','fail','info','warn','skip']);
+          const gates = Object.fromEntries([...ids].map(code => [code, 'not-reported']));
+          for (const c of Array.isArray(r?.checks) ? r.checks : []) {
+            if (ids.has(c?.code) && statuses.has(c.status)) {
+              gates[c.code] = gates[c.code] === 'not-reported' ? c.status : 'duplicate';
+            }
+          }
+          const verdict = r?.result === 'PASS' || r?.result === 'FAIL' ? r.result : 'UNAVAILABLE';
+          const retry = typeof r?.retry === 'boolean' ? r.retry : null;
+          const pageRan = r?.page?.ran === true;
+          const request = r?.page?.real_request;
+          const realMade = request?.made === true;
+          const realStatus = Number.isInteger(request?.status) && request.status >= 100 &&
+            request.status <= 599 ? request.status : null;
+          const fullyObserved = rc === 0 && verdict === 'PASS' && retry === false && pageRan &&
+            realMade && realStatus >= 200 && realStatus < 300 &&
+            ['P1','P2','P3'].every(key => gates[key] === 'pass');
+          const diagnostic = fullyObserved ? 'fully-observed' :
+            verdict === 'UNAVAILABLE' ? 'invalid-verdict' :
+            retry ? 'checker-retry' :
+            !pageRan ? 'page-not-run' :
+            gates.P1 !== 'pass' ? 'page-gate-not-passed' :
+            !realMade ? 'real-request-not-made' :
+            realStatus === null || realStatus < 200 || realStatus >= 300 ? 'real-request-not-2xx' :
+            'full-gates-not-passed';
+          console.log(JSON.stringify({officialExit:rc, preflight, verdict, retry,
+            pageRan, realMade, realStatus, diagnostic, gates, fullyObserved}));
+          if (!fullyObserved) process.exitCode = 1;
+          NODE
+
